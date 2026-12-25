@@ -98,4 +98,4 @@
 - **프로젝트와 별도로 한 것**: 이력 저장과 자동 복구, 반복 실행과 장애 시험. 사본에서만 했고 팀 저장소에는 넣지 않았습니다. 코드 작성과 시험에는 Claude를 사용했습니다.
 - **자료**: [계획서](PROTOCOL.md), [코드](src), [결과](results). 고친 DAG는 [src/dags](src/dags), 이력 표의 변경은 [src/database](src/database)에 있습니다. 다시 실행하는 방법은 [RUN.md](../RUN.md)에 적었습니다.
 
-[포트폴리오로 돌아가기](../README.md)
+[폴더 안내로 돌아가기](../README.md)
