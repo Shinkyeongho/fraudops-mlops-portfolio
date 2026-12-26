@@ -21,7 +21,21 @@
 
    Airflow 환경은 `03-safe-repeat/src/constraints.txt`로 설치했습니다. Airflow 3.1.8의 공식 제한 목록에서 재학습 이미지의 버전과 겹치는 항목을 뺀 파일입니다.
 
+4. **공통 코드 위치**: 세 주제가 함께 쓰는 코드는 `study` 폴더에 있습니다. 명령을 실행할 터미널에서 한 번 지정합니다.
+
+   ```bash
+   export PYTHONPATH="$PWD"
+   ```
+
 폴더 위치는 환경 변수 `FRAUDOPS_REPO`(코드), `IEEE_RAW`(데이터), `EXP_OUT`(결과), `REPEAT_DIR`(3번 주제)로 바꿀 수 있습니다.
+
+## 코드 시험
+
+데이터와 모델 없이 실행합니다. 준비 1번의 코드는 필요합니다.
+
+```bash
+python -m pytest tests
+```
 
 ## 1. 언제 재학습할까
 
@@ -91,6 +105,8 @@ python verify_repeat.py        # DB 원본에서 다시 계산
 - **2번 주제**: `gates.py`, `faults.py judge`, `repeat_same_count.py`, `verify_reproduction.py`가 만든 결과 파일 7개가 올린 파일과 완전히 같습니다. `verify_gates.py`, `verify_bounds.py`, `verify_repeats.py`의 결론도 같습니다.
 - **3번 주제**: `setup.sh`부터 새로 시작해 시험 8개를 통과했고, 고친 코드로 요청 1번을 끝까지 실행했습니다(새 라벨 30,589건, 학습 완료). `count_rules.py`의 결과도 같습니다.
 - **다시 하지 않은 것**: 모델 학습은 저장해 둔 점수를 썼습니다. 3번 주제의 8번 반복과 장애 시험은 12월 23일의 결과입니다.
+
+같은 날 코드 구조를 정리한 뒤 이 비교를 다시 했고, 3번 주제의 반복과 장애 시험도 처음부터 실행했습니다. 결과는 [정리 기록](REFACTORING.md)에 있습니다.
 
 ## 올리지 않은 것
 
