@@ -30,6 +30,13 @@ jobs:
         run: python -m pytest -q tests/test_same_as_original.py tests/test_backend_same_as_original.py
       - name: 나머지 시험
         run: python -m pytest -q tests --ignore=tests/test_same_as_original.py --ignore=tests/test_backend_same_as_original.py
+      # 심화 실험은 cb70ab8 시점의 프로젝트 코드를 읽는다. 데이터와 모델은 필요 없다.
+      - name: 심화 실험 코드 시험
+        working-directory: docs/retraining-study
+        run: |
+          git fetch --no-tags --depth=1 origin cb70ab856de31010bbd1ef83856aab2b4e42c55e
+          git worktree add --detach work/repo FETCH_HEAD
+          python -m pytest -q tests
 
   frontend:
     runs-on: ubuntu-latest
