@@ -3,54 +3,49 @@
 'missing' = pandas 3.1 (key stays empty), 'text' = pandas 2.3 (missing part becomes the text nan).
 Usage: versions.py gold | versions.py train
 """
+
 import sys
 import time
-from paths import *
-import numpy as np
 
-HERE = OUT / 'versions'
-SPLITS = {'train': (1, 145), 'selection': (146, 161), 'final': (162, 182)}
+from study.labels import load_silver
+from study.periods import SEEDS, TRAIN_END
+from study.project import features
+from study.training import transform
+from study.trust.versions import (FOLDER, KEY_RULES, VERSIONS, Version, customer_keys, save, score_after_145,
+                                  train_until_145)
 
 
-def gold():
-    from preprocessing import features
-    from uid_versions import key_pandas2
-    s = load_silver()
-    HERE.mkdir(exist_ok=True)
-    original = features.add_uid
-    for rule, key in (('missing', original), ('text', key_pandas2)):
-        features.add_uid = key
-        fb = features.FeatureBuilder().fit(s[s.day <= 145])
-        X = np.concatenate([fb.transform(s.iloc[a:a + 60000]).to_numpy(dtype=np.float32) for a in range(0, len(s), 60000)])
-        np.save(HERE / f'{rule}.npy', X)
+def build_inputs() -> None:
+    silver = load_silver()
+    for rule in KEY_RULES:
+        with customer_keys(rule):
+            X = transform(features.FeatureBuilder().fit(silver[silver.day <= TRAIN_END]), silver)
+        save(rule, X)
         print(rule, X.shape, flush=True)
-        del X, fb
 
 
-def train():
+def train_version(version: Version) -> None:
     import joblib
-    from training.candidates import make_candidate
-    data = np.load(OUT / 'labels.npz')
-    day, y = data['day'], data['fraud'].astype(int)
-    n = int((day <= 145).sum())
-    weight = float((y[:n] == 0).sum() / (y[:n] == 1).sum())
-    for seed in SEEDS:
-        for kind in ('xgboost', 'lightgbm'):
-            for rule in ('text', 'missing'):
-                other = 'missing' if rule == 'text' else 'text'
-                target = HERE / f'{kind}-{rule}-served-{other}-{seed}.npy'  # written last
-                if target.exists():
-                    continue
-                X = np.load(HERE / f'{rule}.npy', mmap_mode='r')
-                t = time.time()
-                model = make_candidate(kind, weight, seed)
-                model.fit(X[:n], y[:n])
-                joblib.dump(model, HERE / f'{kind}-{rule}-{seed}.joblib')
-                np.save(HERE / f'{kind}-{rule}-{seed}.npy', model.predict_proba(X[n:])[:, 1])
-                # Same model, but the serving side builds customer keys with the other rule (training-serving skew).
-                np.save(target, model.predict_proba(np.load(HERE / f'{other}.npy', mmap_mode='r')[n:])[:, 1])
-                print(kind, rule, seed, round(time.time() - t), 's', flush=True)
 
+    if (FOLDER / f'{version.scores_other_keys}.npy').exists():
+        return
+    started = time.time()
+    model = train_until_145(version.rule, version.kind, version.seed)
+    joblib.dump(model, FOLDER / f'{version.scores}.joblib')
+    save(version.scores, score_after_145(model, version.rule))
+    # Same model, but the serving side builds customer keys with the other rule (training-serving skew). Written last:
+    # its presence means that this version is finished.
+    save(version.scores_other_keys, score_after_145(model, version.other_rule))
+    print(version.kind, version.rule, version.seed, round(time.time() - started), 's', flush=True)
+
+
+def train_all() -> None:
+    for version in sorted(VERSIONS, key=lambda version: SEEDS.index(version.seed)):  # one seed of every kind first
+        train_version(version)
+
+
+STAGES = {'gold': build_inputs, 'train': train_all}
 
 if __name__ == '__main__':
-    {'gold': gold, 'train': train}[sys.argv[1]]()
+    FOLDER.mkdir(exist_ok=True)
+    STAGES[sys.argv[1]]()

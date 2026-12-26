@@ -1,39 +1,40 @@
 """How far apart are LightGBM models trained on the same file with the same seed?
 
-Largest score difference between every pair of runs, so that runs giving the same model can be grouped. Also the team approval of each run.
-Usage: compare_repeats.py <text|pandas2|missing>
+Largest score difference between every pair of runs, so that runs giving the same model can be grouped. Also the team
+approval of each run. Usage: compare_repeats.py <text|pandas2|missing>
 """
-import glob
+
 import itertools
-import os
 import sys
+
 import numpy as np
-from sklearn.metrics import average_precision_score
-from paths import OUT
 
-RUNS = OUT / 'versions'
-inputs = sys.argv[1]
-names = [f'lightgbm-{inputs}-42', f'airflow-{inputs}-lightgbm-42'] + sorted(
-    os.path.basename(p)[:-4] for p in glob.glob(f'{RUNS}/way-{inputs}-*.npy') + glob.glob(f'{RUNS}/again-*-{inputs}-lightgbm-*.npy'))
-runs = {n: np.load(f'{RUNS}/{n}.npy') for n in names if os.path.exists(f'{RUNS}/{n}.npy')}
-data = np.load(OUT / 'labels.npz')
-day, y = data['day'], data['fraud'].astype(int)
-window = (day[day > 145] >= 162) & (day[day > 145] <= 182)
-fraud = y[day > 145][window] == 1
+from study.approval import check
+from study.labels import load_labels, v1_scores, version_scores
+from study.metrics import blocked_normal, measure, missed
+from study.periods import FINAL
+from study.trust.versions import FOLDER
 
 
-def look(s):
-    block, auth = s >= .81, s >= .71
-    return (average_precision_score(fraud, s), (block & fraud).sum() / fraud.sum(), (auth & fraud).sum() / fraud.sum(),
-            (block & fraud).sum() / block.sum(), block.mean())
+def find_runs(inputs: str) -> list[str]:
+    """Every stored run that was trained on these inputs."""
+    first = [f'lightgbm-{inputs}-42', f'airflow-{inputs}-lightgbm-42']
+    repeats = sorted(path.stem for pattern in (f'way-{inputs}-*.npy', f'again-*-{inputs}-lightgbm-*.npy')
+                     for path in FOLDER.glob(pattern))
+    return [name for name in [*first, *repeats] if (FOLDER / f'{name}.npy').exists()]
 
 
-v1 = look(np.load(OUT / 'scores/v1-101-42.npy')[(day[day > 101] >= 162) & (day[day > 101] <= 182)].astype(float))
-for n, s in runs.items():
-    s = s[window].astype(float)
-    new = look(s)
-    checks = [new[0] - v1[0] >= .005, new[1] >= v1[1], new[2] >= v1[2], v1[3] - new[3] <= .02, abs(new[4] / v1[4] - 1) <= .3]
-    print(n, 'missed', int((fraud & (s < .71)).sum()), 'blocked normal', int((~fraud & (s >= .81)).sum()),
-          'approved' if all(checks) else 'refused', [bool(c) for c in checks])
-for a, b in itertools.combinations(runs, 2):
-    print(f'{a} | {b} | largest {abs(runs[a] - runs[b]).max():.6f} | mean {abs(runs[a] - runs[b]).mean():.6f}')
+if __name__ == '__main__':
+    runs = {name: np.load(FOLDER / f'{name}.npy') for name in find_runs(sys.argv[1])}
+    labels = load_labels()
+    rows = FINAL.of(labels.day)
+    fraud = labels.fraud[rows]
+    v1 = measure(fraud, v1_scores()[rows])
+    for name in runs:
+        scores = version_scores(name)[rows]
+        checks = check(measure(fraud, scores), v1)
+        print(name, 'missed', missed(fraud, scores), 'blocked normal', blocked_normal(fraud, scores),
+              'approved' if all(checks.values()) else 'refused', list(checks.values()))
+    for a, b in itertools.combinations(runs, 2):
+        gap = abs(runs[a] - runs[b])
+        print(f'{a} | {b} | largest {gap.max():.6f} | mean {gap.mean():.6f}')

@@ -5,37 +5,27 @@ forced. The sums are added in a different order, so the trees can differ. This t
 run several times and says which way was used. Run with the Airflow environment.
 Usage: repeat_training.py <auto|col|row> <times>
 """
+
 import json
 import subprocess
 import sys
 import time
-from paths import HERE
 
-ONE = '''
-import hashlib, json, sys
-import pandas as pd
-sys.path.insert(0, %r)
-from training.candidates import make_candidate
-snapshot, way = sys.argv[1:]
-names = json.load(open(snapshot + '/feature_list.json'))
-train, val = (pd.read_parquet(f'{snapshot}/{part}.parquet') for part in ('train', 'validation'))
-for frame in (train, val):
-    frame[names] = frame[names].replace([float('inf'), float('-inf')], float('nan'))
-y = train.isFraud.to_numpy(dtype=int)
-model = make_candidate('lightgbm', float((y == 0).sum() / (y == 1).sum()))
-model.set_params(verbosity=1, **({} if way == 'auto' else {f'force_{way}_wise': True}))
-model.fit(train[names], y)
-score = model.predict_proba(val[names])[:, 1]
-fraud = val.isFraud.to_numpy() == 1
-print('RESULT', json.dumps({'scores': hashlib.sha256(score.tobytes()).hexdigest()[:12], 'missed_71': int((fraud & (score < .71)).sum())}))
-''' % str(HERE / 'repo/ml')
+from study.repeat.one_training import HISTOGRAM_WAYS
 
-way, times = sys.argv[1], int(sys.argv[2])
-first = min((HERE / 'run/repeat-original/service-requests').glob('*/status.json'), key=lambda p: json.loads(p.read_text())['request_id'])
-for i in range(times):
-    t = time.time()
-    done = subprocess.run([sys.executable, '-c', ONE, str(first.parent / 'snapshot'), way], capture_output=True, text=True)
-    text = done.stdout + done.stderr
-    chosen = [line.split('Auto-choosing ')[1].split(' multi')[0] for line in text.splitlines() if 'Auto-choosing' in line]
-    result = [line for line in text.splitlines() if line.startswith('RESULT')]
-    print(way, i, chosen or 'forced', result or text[-1500:], round(time.time() - t, 1), 's', flush=True)
+
+def train_in_own_process(way: str) -> tuple[list[str], list[str], str]:
+    """The way LightGBM chose, the result line, and the whole output in case there is no result."""
+    settings = json.dumps({'verbosity': 1, **HISTOGRAM_WAYS[way]})
+    done = subprocess.run([sys.executable, '-m', 'study.repeat.one_training', settings], capture_output=True, text=True)
+    lines = (done.stdout + done.stderr).splitlines()
+    chosen = [line.split('Auto-choosing ')[1].split(' multi')[0] for line in lines if 'Auto-choosing' in line]
+    return chosen, [line for line in lines if line.startswith('RESULT')], '\n'.join(lines)
+
+
+if __name__ == '__main__':
+    way, times = sys.argv[1], int(sys.argv[2])
+    for i in range(times):
+        started = time.time()
+        chosen, result, output = train_in_own_process(way)
+        print(way, i, chosen or 'forced', result or output[-1500:], round(time.time() - started, 1), 's', flush=True)

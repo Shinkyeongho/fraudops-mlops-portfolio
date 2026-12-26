@@ -1,49 +1,71 @@
 """A small stand-in for the serving model, so the DAG can score its reference. Not a quality claim."""
+
 import json
 import pickle
-import sys
-import pandas as pd
-import pymysql
-from paths import HERE
 
-sys.path[:0] = [str(HERE / 'repo/ml'), str(HERE / 'repo/airflow/dags')]
-from preprocessing.features import FeatureBuilder
-from preprocessing.silver import clean
-from serving.predictor import FraudPredictor, to_frame
-from training.candidates import make_candidate
 import mlflow
+import pandas as pd
 
-connection = pymysql.connect(unix_socket='/tmp/deep-mysql.sock', user='root', database='fraudops')
-rows = pd.read_sql('SELECT t.transaction_id, t.model_features, l.is_fraud FROM transactions t JOIN fraud_labels l '
-                   "USING (transaction_id) WHERE t.created_at < '2026-03-17' ORDER BY t.created_at", connection)
-records = [json.loads(v) for v in rows.model_features]
-probe = pd.DataFrame.from_records(records)
-probe['TransactionID'], probe['has_identity'] = 0, 0
-probe = clean(probe)
-schema = {c: ('object' if not pd.api.types.is_numeric_dtype(probe[c]) else
-              'float64' if probe[c].isna().any() or probe[c].dtype.kind == 'f' else 'int64') for c in probe}
-# Counts that are whole numbers here may be missing for a later transaction, so only time columns stay integer.
-schema = {c: 'float64' if t == 'int64' and c not in ('TransactionID', 'TransactionDT', 'day', 'hour', 'dow', 'has_identity')
-          else t for c, t in schema.items()}
-silver = to_frame(records, schema)
-y = rows.is_fraud.to_numpy()
-builder = FeatureBuilder().fit(silver)
-model = make_candidate('lightgbm', float((y == 0).sum() / (y == 1).sum()))
-model.set_params(n_estimators=150, n_jobs=2)
-model.fit(builder.transform(silver), y)
-target = HERE / 'run/reference/1'
-target.mkdir(parents=True, exist_ok=True)
-(HERE / 'run/input_schema.json').write_text(json.dumps(schema))
-(target / 'input_schema.json').write_text(json.dumps(schema))
-with (target / 'feature_builder.pkl').open('wb') as f:
-    pickle.dump(builder, f)
-meta = {'model_name': 'fraud-model', 'model_version': '1', 'algorithm': 'lightgbm'}
-(target / 'meta.json').write_text(json.dumps(meta))
-picks = [json.loads(json.dumps(r)) for r in records[:5]]
-scores = FraudPredictor(model, builder, schema, meta).score(picks)
-(target / 'samples.json').write_text(json.dumps([{'input': r, 'expected_score': float(s)} for r, s in zip(picks, scores)]))
-uri = HERE / 'run/reference-model'
-if not uri.exists():
-    mlflow.lightgbm.save_model(model, str(uri))
-print('reference trained on', len(rows), 'rows,', len(builder.feature_names), 'features,',
-      FraudPredictor.load('1', artifacts_root=str(HERE / 'run/reference'), model_uri=str(uri)).self_check())
+from study.folders import use_code
+from study.repeat import CHANGED_COPY, RUN
+from study.repeat.database import connect
+from study.training import class_weight
+
+use_code(CHANGED_COPY)
+from preprocessing.features import FeatureBuilder  # noqa: E402
+from preprocessing.silver import clean  # noqa: E402
+from serving.predictor import FraudPredictor, to_frame  # noqa: E402
+from training.candidates import make_candidate  # noqa: E402
+
+TRAIN_BEFORE = '2026-03-17'
+WHOLE_NUMBERS = ('TransactionID', 'TransactionDT', 'day', 'hour', 'dow', 'has_identity')
+META = {'model_name': 'fraud-model', 'model_version': '1', 'algorithm': 'lightgbm'}
+FOLDER, MODEL = RUN / 'reference/1', RUN / 'reference-model'
+
+
+def read_labeled() -> pd.DataFrame:
+    with connect() as connection:
+        return pd.read_sql('SELECT t.transaction_id, t.model_features, l.is_fraud FROM transactions t '
+                           'JOIN fraud_labels l USING (transaction_id) WHERE t.created_at < %s ORDER BY t.created_at',
+                           connection, params=(TRAIN_BEFORE,))
+
+
+def column_type(name: str, column: pd.Series) -> str:
+    """Counts that are whole numbers here may be missing for a later transaction, so only time columns stay integer."""
+    if not pd.api.types.is_numeric_dtype(column):
+        return 'object'
+    whole = not column.isna().any() and column.dtype.kind != 'f'
+    return 'int64' if whole and name in WHOLE_NUMBERS else 'float64'
+
+
+def input_schema(records: list[dict]) -> dict[str, str]:
+    probe = clean(pd.DataFrame.from_records(records).assign(TransactionID=0, has_identity=0))
+    return {name: column_type(name, probe[name]) for name in probe}
+
+
+def save_bundle(builder, schema: dict[str, str], samples: list[dict]) -> None:
+    """The files that the serving code of the team expects next to a model."""
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    (RUN / 'input_schema.json').write_text(json.dumps(schema))
+    for name, content in (('input_schema', schema), ('meta', META), ('samples', samples)):
+        (FOLDER / f'{name}.json').write_text(json.dumps(content))
+    with (FOLDER / 'feature_builder.pkl').open('wb') as file:
+        pickle.dump(builder, file)
+
+
+if __name__ == '__main__':
+    rows = read_labeled()
+    records = [json.loads(value) for value in rows.model_features]
+    schema = input_schema(records)
+    silver, y = to_frame(records, schema), rows.is_fraud.to_numpy()
+    builder = FeatureBuilder().fit(silver)
+    model = make_candidate('lightgbm', class_weight(y)).set_params(n_estimators=150, n_jobs=2)
+    model.fit(builder.transform(silver), y)
+    picks = [dict(record) for record in records[:5]]
+    scores = FraudPredictor(model, builder, schema, META).score(picks)
+    save_bundle(builder, schema, [{'input': record, 'expected_score': float(score)}
+                                  for record, score in zip(records, scores)])
+    if not MODEL.exists():
+        mlflow.lightgbm.save_model(model, str(MODEL))
+    stored = FraudPredictor.load('1', artifacts_root=str(FOLDER.parent), model_uri=str(MODEL))
+    print('reference trained on', len(rows), 'rows,', len(builder.feature_names), 'features,', stored.self_check())

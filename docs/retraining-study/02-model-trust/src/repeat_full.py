@@ -4,48 +4,39 @@ Counts missed frauds (71), blocked normal transactions (81), recall for the same
 team's approval, then compares the scores with the run stored earlier.
 Usage: repeat_full.py <inputs> <lightgbm|xgboost> <number of this repeat> <stored earlier run>
 """
+
 import json
 import sys
 import time
+
 import numpy as np
 import pandas as pd
-from sklearn.metrics import average_precision_score
-from paths import OUT
-from training.candidates import make_candidate
-inputs, kind, number, stored = sys.argv[1:]
-data = np.load(f'{OUT}/labels.npz')
-y, day = data['fraud'].astype(int), data['day']
-n = int((day <= 145).sum())
-X = np.load(f'{OUT}/versions/{inputs}.npy', mmap_mode='r')
-started = time.time()
-model = make_candidate(kind, float((y[:n] == 0).sum() / (y[:n] == 1).sum()), 42)
-model.fit(X[:n], y[:n])
-score = model.predict_proba(X[n:])[:, 1]
-np.save(f'{OUT}/versions/again-{pd.__version__}-{inputs}-{kind}-{number}.npy', score)
-fraud = y[(day >= 162) & (day <= 182)] == 1
+
+from study.approval import approved
+from study.labels import load_labels, v1_scores, version_scores
+from study.metrics import blocked_normal, measure, missed
+from study.periods import FINAL
+from study.trust.versions import FOLDER, save, score_after_145, train_until_145
 
 
-def look(s):
-    s = s.astype(float)
-    block, auth = s >= .81, s >= .71
-    top = np.argsort(-s, kind='stable')[:1132]
-    return {'ap': average_precision_score(fraud, s), 'missed': int((fraud & ~auth).sum()), 'blocked_normal': int((block & ~fraud).sum()),
-            'recall_top': fraud[top].mean() * 1132 / fraud.sum(), 'r81': (block & fraud).sum() / fraud.sum(),
-            'r71': (auth & fraud).sum() / fraud.sum(), 'p81': (block & fraud).sum() / block.sum(), 'rate': block.mean()}
+def describe(name: str) -> dict:
+    labels = load_labels()
+    rows = FINAL.of(labels.day)
+    fraud, scores = labels.fraud[rows], version_scores(name)
+    return {'missed': missed(fraud, scores[rows]), 'blocked_normal': blocked_normal(fraud, scores[rows]),
+            'recall_top': round(labels.count(scores, FINAL).recall, 4),
+            'approved': approved(measure(fraud, scores[rows]), measure(fraud, v1_scores()[rows]))}
 
 
-def approved(new, old):
-    return bool(new['ap'] - old['ap'] >= .005 and new['r81'] >= old['r81'] and new['r71'] >= old['r71']
-                and old['p81'] - new['p81'] <= .02 and abs(new['rate'] / old['rate'] - 1) <= .3)
-
-
-v1 = look(np.load(f'{OUT}/scores/v1-101-42.npy')[(day[day > 101] >= 162) & (day[day > 101] <= 182)])
-window = (day[n:] >= 162) & (day[n:] <= 182)
-before = np.load(f'{OUT}/versions/{stored}.npy')
-result = {}
-for name, s in (('stored', before), ('again', score)):
-    r = look(s[window])
-    result[name] = {'missed': r['missed'], 'blocked_normal': r['blocked_normal'], 'recall_top': round(float(r['recall_top']), 4), 'approved': approved(r, v1)}
-print('RESULT', json.dumps({'pandas': pd.__version__, 'inputs': inputs, 'kind': kind, 'number': number, **result, 'v1_missed': v1['missed'],
-                            'identical': bool((before == score).all()), 'largest_gap': round(float(abs(before - score).max()), 4),
-                            'seconds': round(time.time() - started)}), flush=True)
+if __name__ == '__main__':
+    inputs, kind, number, stored = sys.argv[1:]
+    started = time.time()
+    again = f'again-{pd.__version__}-{inputs}-{kind}-{number}'
+    save(again, score_after_145(train_until_145(inputs, kind), inputs))
+    before, after = np.load(FOLDER / f'{stored}.npy'), np.load(FOLDER / f'{again}.npy')
+    rows = FINAL.of(load_labels().day)
+    print('RESULT', json.dumps({
+        'pandas': pd.__version__, 'inputs': inputs, 'kind': kind, 'number': number, 'stored': describe(stored),
+        'again': describe(again), 'v1_missed': missed(load_labels().fraud[rows], v1_scores()[rows]),
+        'identical': bool((before == after).all()), 'largest_gap': round(float(abs(before - after).max()), 4),
+        'seconds': round(time.time() - started)}), flush=True)
